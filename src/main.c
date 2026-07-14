@@ -6,6 +6,12 @@
 //a bitmask (one bit per nozzle, 21 bytes) into the nozzle characteristic. While
 //printing is active, that pattern is fired continuously, row after row.
 //
+//A built-in demo mode is available (see DEMO_MODE_DEFAULT below). When enabled,
+//the BLE nozzle pattern is ignored and a fixed, regular test pattern is fired
+//instead: only every DEMO_NOZZLE_SPACING'th nozzle is active (e.g. nozzles
+//1, 15, 29, ... when counting from 1). The pattern offset slowly shifts so that
+//every nozzle of the row gets exercised over time.
+//
 //Controls:
 // - Button on GPIO34 (active low, external pull-up needed): start printing
 // - Button on GPIO35 (active low, external pull-up needed): stop printing
@@ -51,12 +57,27 @@
 
 #define WAVEFORM_DMALEN 1500
 
+//Demo mode configuration.
+// - DEMO_MODE_DEFAULT: initial value of the demo_mode flag. Set to true to fire
+//   the built-in demo pattern instead of the BLE-provided nozzle data, false to
+//   use the normal BLE-controlled printing.
+// - DEMO_NOZZLE_SPACING: only every N'th nozzle is fired at once (14 -> 1, 15, 29, ...).
+// - DEMO_ROWS_PER_STEP: after this many rows the pattern offset advances by one,
+//   so that over time every nozzle of the row gets fired. Larger = slower shift.
+#define DEMO_MODE_DEFAULT   true
+#define DEMO_NOZZLE_SPACING 14
+#define DEMO_ROWS_PER_STEP  50
+
 //Queue for nozzle data
 static QueueHandle_t nozdata_queue;
 
 //Set by the control task, read by the print task.
 static volatile bool print_active = false;
 static volatile bool init_error = false;
+
+//When true, the print task fires the built-in demo pattern instead of the BLE
+//nozzle data. Can be toggled at runtime to activate/deactivate the demo code.
+static volatile bool demo_mode = DEMO_MODE_DEFAULT;
 
 static void printcart_init(void) {
 	//Create nozzle data queue
@@ -107,6 +128,28 @@ static void send_ble_row(void) {
 	xQueueSend(nozdata_queue, nozdata, portMAX_DELAY);
 }
 
+//Build one row of the built-in demo pattern and queue it for the I2S interrupt.
+//Fires only every DEMO_NOZZLE_SPACING'th nozzle (e.g. 1, 15, 29, ... counting
+//from 1). The starting offset advances by one every DEMO_ROWS_PER_STEP rows so
+//that, over time, every nozzle of the row is exercised. Like send_ble_row(),
+//this blocks on the queue and so paces the print task to the row rate.
+static void send_demo_row(void) {
+	static int offset=0;   //current start nozzle of the pattern (0..DEMO_NOZZLE_SPACING-1)
+	static int row_ct=0;   //rows fired since the last offset step
+	uint8_t nozdata[PRINTCART_NOZDATA_SZ];
+	memset(nozdata, 0, PRINTCART_NOZDATA_SZ);
+	for (int y=offset; y<PRINTCART_BLACK_ROW_NOZZLES; y+=DEMO_NOZZLE_SPACING) {
+		printcart_fire_nozzle_black(nozdata, y);
+	}
+	//Advance the pattern so all nozzles get fired over time.
+	row_ct++;
+	if (row_ct>=DEMO_ROWS_PER_STEP) {
+		row_ct=0;
+		offset=(offset+1)%DEMO_NOZZLE_SPACING;
+	}
+	xQueueSend(nozdata_queue, nozdata, portMAX_DELAY);
+}
+
 static void gpio_init(void) {
 	gpio_config_t btn_conf={
 		.mode=GPIO_MODE_INPUT,
@@ -135,7 +178,11 @@ static bool button_pressed(int pin) {
 static void print_task(void *arg) {
 	while(1) {
 		if (print_active) {
-			send_ble_row();
+			if (demo_mode) {
+				send_demo_row();
+			} else {
+				send_ble_row();
+			}
 		} else {
 			vTaskDelay(pdMS_TO_TICKS(10));
 		}
